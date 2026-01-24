@@ -44,6 +44,23 @@ export class UsersController {
         private awsservice: AwsService,
     ) {}
 
+    @Get("check-username/:username")
+    @ApiOperation({ summary: "Check if username is available" })
+    @ApiResponse({
+        status: 200,
+        description: "Returns username availability status",
+        schema: {
+            type: "object",
+            properties: {
+                available: { type: "boolean" },
+                message: { type: "string" },
+            },
+        },
+    })
+    checkUsername(@Param("username") username: string) {
+        return this.usersService.checkUsernameAvailability(username);
+    }
+
     @ApiBearerAuth()
     @ValidateUser()
     @Get("me")
@@ -72,6 +89,13 @@ export class UsersController {
                     example:
                         '[{"orderId":1,"platformName":"Instagram","platformLink":"https://instagram.com/example"}]',
                 },
+                location: { type: "string", example: "new-yourk usa" },
+                hashTags: {
+                    type: "string",
+                    description: "JSON string of hash tags array",
+                    example: '["facebook", "art"]',
+                },
+                username: { type: "string", example: "john_doe" },
             },
         },
     })
@@ -93,12 +117,32 @@ export class UsersController {
     ) {
         console.log("Raw body received:", body);
 
+        // Parse hashTags properly
+        let parsedHashTags: string[] | undefined;
+        if (body.hashTags) {
+            if (Array.isArray(body.hashTags)) {
+                parsedHashTags = body.hashTags;
+            } else if (typeof body.hashTags === "string") {
+                try {
+                    parsedHashTags = JSON.parse(body.hashTags);
+                } catch {
+                    parsedHashTags = body.hashTags
+                        .split(",")
+                        .map((tag) => tag.trim())
+                        .filter((tag) => tag.length > 0);
+                }
+            }
+        }
+
         // Create proper DTO
         const updateMeDto: UpdateMeDto = {
             full_name: body.full_name,
             phone: body.phone,
+            username: body.username && body.username.trim() !== "" ? body.username : undefined,
             short_bio: body.short_bio,
             profile_image_url: body.profile_image_url,
+            location: body.location,
+            hashTags: parsedHashTags,
         };
 
         // Handle socialProfiles
@@ -139,6 +183,8 @@ export class UsersController {
             const uploaded = await this.awsservice.upload(file);
             updateMeDto.profilePhoto = uploaded.url;
         }
+
+        // console.log("************************",updateMeDto);
 
         return this.usersService.updateMe(user.userId, updateMeDto);
     }
@@ -210,8 +256,9 @@ export class UsersController {
     @ApiQuery({ name: "limit", required: false, example: 10 })
     @ApiQuery({ name: "filter", required: false, example: "top-rated" })
     @ApiQuery({ name: "search", required: false, example: "" })
-    findAllArtist(@Query() query: FindArtistDto) {
-        return this.usersService.findAllArtist(query);
+    @ApiQuery({ name: "username", required: false, example: "john_doe" })
+    findAllArtist(@Query() query: FindArtistDto, @GetUser() user: any) {
+        return this.usersService.findAllArtist(query, user);
     }
 
     @ApiBearerAuth()
@@ -247,11 +294,24 @@ export class UsersController {
     @ApiOperation({ summary: "Get user by ID access all user" })
     @ApiResponse({ status: 200, description: "User found" })
     @ApiResponse({ status: 404, description: "User not found" })
-    findOne(@Param("id") id: string, @GetUser("userId") userId: string) {
-        console.log(userId);
-        return this.usersService.findOne(id);
+    findOne(@Param("id") id: string, @GetUser("userId") currentUserId: string) {
+        return this.usersService.findOne(id, currentUserId);
     }
 
+    // ----------inquery with id----------------
+
+    @ApiBearerAuth()
+    @ValidateUser()
+    @Get(":id/inquiry")
+    @ApiOperation({
+        summary: "Get user by ID access all user and notify the inquiry specific user",
+    })
+    @ApiResponse({ status: 200, description: "User found" })
+    @ApiResponse({ status: 404, description: "User not found" })
+    findOneUserIdInquiry(@Param("id") id: string, @GetUser("userId") currentUserId: string) {
+        return this.usersService.findOneUserIdInquiry(id, currentUserId);
+    }
+    // ---------------------------------------
     @ApiBearerAuth()
     @ValidateUser()
     @Patch(":id")
@@ -276,13 +336,27 @@ export class UsersController {
     @ApiOperation({ summary: "Delete user by ID" })
     @ApiResponse({ status: 200, description: "User deleted successfully" })
     remove(@Param("id") id: string, @GetUser() user: any) {
-        const isOwner = user.id === id;
+        const isOwner = user.userId === id;
         const isAdmin = ["ADMIN", "SUPER_ADMIN"].includes(user.roles);
         if (!isOwner && !isAdmin) {
             throw new ForbiddenException("You are not authorized to update this user");
         }
         return this.usersService.remove(id);
     }
+
+    // @ApiBearerAuth()
+    // @ValidateUser()
+    // @Delete("deleteMyaccount:id")
+    // @ApiOperation({ summary: "Delete my account by ID" })
+    // @ApiResponse({ status: 200, description: "User deleted successfully" })
+    // DeleteMy(@Param("id") id: string, @GetUser() user: any) {
+    //     const isOwner = user.id === id;
+    //     const isAdmin = ["ADMIN", "SUPER_ADMIN"].includes(user.roles);
+    //     if (!isOwner && !isAdmin) {
+    //         throw new ForbiddenException("You are not authorized to update this user");
+    //     }
+    //     return this.usersService.remove(id);
+    // }
 
     @ApiBearerAuth()
     @ValidateSuperAdmin()

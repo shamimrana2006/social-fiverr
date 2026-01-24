@@ -1,6 +1,8 @@
 import { HttpException, Injectable, NotFoundException } from "@nestjs/common";
 
-import { Role } from "@prisma/client";
+import { EVENT_TYPES, InquiryMeta } from "@common/interface/events.name";
+import { EventEmitter2 } from "@nestjs/event-emitter";
+import { OrderStatus, Role } from "@prisma/client";
 import agoron2 from "argon2";
 import { PrismaService } from "src/lib/prisma/prisma.service";
 import { UtilsService } from "src/lib/utils/utils.service";
@@ -11,6 +13,7 @@ export class UsersService {
     constructor(
         private prisma: PrismaService,
         private utils: UtilsService,
+        private readonly eventEmitter: EventEmitter2,
     ) {}
 
     async create(Userdata: CreateUserDto) {
@@ -35,11 +38,42 @@ export class UsersService {
         }
     }
 
+    async checkUsernameAvailability(username: string) {
+        if (!username || username.trim() === "") {
+            throw new HttpException("Username is required", 400);
+        }
+
+        const trimmedUsername = username.trim().toLowerCase();
+
+        const existingUser = await this.prisma.user.findFirst({
+            where: {
+                username: {
+                    equals: trimmedUsername,
+                    mode: "insensitive",
+                },
+            },
+        });
+
+        if (existingUser) {
+            return {
+                success: false,
+                available: false,
+                message: "Username is already taken",
+            };
+        }
+
+        return {
+            success: true,
+            available: true,
+            message: "Username is available",
+        };
+    }
+
     async findAll(params: { page: number; limit: number; isActive?: boolean; search?: string }) {
         const { page, limit, isActive, search } = params;
 
         const whereCondition: any = {
-            isDeleted: false,
+            // isDeleted: false,
             ...(isActive !== undefined ? { isActive } : {}),
         };
 
@@ -156,6 +190,28 @@ export class UsersService {
                 },
                 // devices: true,
                 services: true,
+                following: {
+                    include: {
+                        following: {
+                            select: {
+                                id: true,
+                                full_name: true,
+                                profilePhoto: true,
+                            },
+                        },
+                    },
+                },
+                follwers: {
+                    include: {
+                        followers: {
+                            select: {
+                                id: true,
+                                full_name: true,
+                                profilePhoto: true,
+                            },
+                        },
+                    },
+                },
                 // serviceRequests: {
                 //     include: {
                 //         buyer: true,
@@ -195,23 +251,44 @@ export class UsersService {
         const startDate = new Date(now.getFullYear(), now.getMonth(), 1);
         const endDate = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
 
-        const totalDeals = await this.prisma.payment.count({
+        const totalDeals = await this.prisma.order.count({
             where: {
-                userId: id,
-                status: "COMPLETED",
-                createdAt: { gte: startDate, lte: endDate },
+                sellerId: id,
+                status: OrderStatus.RELEASED,
+                // updatedAt: { gte: startDate, lte: endDate },
             },
         });
 
-        const totalEarningsResult = await this.prisma.payment.aggregate({
-            _sum: { amount: true },
-            where: {
-                userId: id,
-                status: "COMPLETED",
-                createdAt: { gte: startDate, lte: endDate },
-            },
+        // const totalEarningsResult = await this.prisma.order.aggregate({
+        //     _sum: { seller_amount: true },
+        //     where: {
+        //         sellerId: id,
+        //         status: OrderStatus.RELEASED,
+        //         updatedAt: { gte: startDate, lte: endDate },
+        //     },
+        // });
+        // const totalEarnings = (totalEarningsResult._sum.seller_amount || 0) / 100;
+
+        // ---------------------------- total earnings calculation ----------------------------
+        const totalReleased = await this.prisma.order.aggregate({
+            where: { sellerId: id, status: OrderStatus.RELEASED },
+            _sum: { seller_amount: true },
         });
-        const totalEarnings = totalEarningsResult._sum.amount ?? 0;
+        const totalSuccessfullREleaseAmount = totalReleased._sum.seller_amount || 0;
+        const pendingOrders = await this.prisma.order.aggregate({
+            where: {
+                sellerId: id,
+                status: {
+                    in: [OrderStatus.IN_PROGRESS, OrderStatus.PROOF_SUBMITTED],
+                },
+            },
+            _sum: { seller_amount: true },
+        });
+
+        const pendingClearance = pendingOrders._sum.seller_amount || 0;
+        let totalEarning = totalSuccessfullREleaseAmount + pendingClearance;
+        totalEarning = totalEarning / 100;
+        // ----------------------------
 
         const avgRatingResult = await this.prisma.review.aggregate({
             _avg: { rating: true },
@@ -221,11 +298,16 @@ export class UsersService {
         });
         const avgRating = avgRatingResult._avg.rating ?? 0;
 
+        const followingCount = user.following ? user.following.length : 0;
+        const followerCount = user.follwers ? user.follwers.length : 0;
+
         return {
             ...user,
+            followingCount,
+            followerCount,
             stats: {
                 totalDeals,
-                totalEarnings,
+                totalEarnings: totalEarning,
                 avgRating: parseFloat(avgRating.toFixed(2)),
                 monthRange: {
                     start: startDate.toISOString(),
@@ -241,11 +323,36 @@ export class UsersService {
         const existingUser = await this.prisma.user.findUnique({ where: { id: userId } });
         if (!existingUser) throw new NotFoundException("User not found");
 
+        if (dto.phone) {
+            const existPhoneNumber = await this.prisma.user.findFirst({
+                where: { phone: dto.phone },
+            });
+
+            if (existPhoneNumber && existPhoneNumber.id !== userId) {
+                throw new HttpException("Phone number already in use by another user", 400);
+            }
+        }
+
+        if (dto.username) {
+            const existUsername = await this.prisma.user.findFirst({
+                where: { username: dto.username },
+            });
+
+            if (existUsername && existUsername.id !== userId) {
+                throw new HttpException("Username already in use by another user", 400);
+            }
+        }
+
         // User table updates
         const userPayload: UpdateUserDto = {};
         if (dto.full_name !== undefined) userPayload.full_name = dto.full_name;
-        if (dto.phone !== undefined) userPayload.phone = dto.phone;
+        if (dto.phone !== undefined && dto.phone !== null && dto.phone.trim() !== "") {
+            userPayload.phone = dto.phone;
+        }
         if (dto.profilePhoto !== undefined) userPayload.profilePhoto = dto.profilePhoto;
+        if (dto.location !== undefined) userPayload.location = dto.location;
+        if (dto.hashTags !== undefined) userPayload.hashTags = dto.hashTags;
+        if (dto.username !== undefined) userPayload.username = dto.username;
 
         // Profile table updates
         const profilePayload = {
@@ -350,20 +457,28 @@ export class UsersService {
         return this.findMe(userId);
     }
 
-    async findAllArtist({ page = 1, limit = 10, filter, search }: FindArtistDto) {
-        const skip = (page - 1) * limit;
-
+    async findAllArtist({ page = 1, limit, filter, search }: FindArtistDto, user: any) {
         const baseWhere: any = {
             isDeleted: false,
             isActive: true,
-            role: Role.ARTIST,
+            isVerified: true,
+            role: {
+                notIn: [Role.SUPER_ADMIN],
+            },
+            // id: { not: user.userId },
         };
 
-        // 🔹 Add search system (artist_name OR service_name)
+        // 🔹 Add search system (artist_name OR service_name OR hashtags OR location)
         if (search) {
             baseWhere.OR = [
                 {
                     full_name: {
+                        contains: search,
+                        mode: "insensitive",
+                    },
+                },
+                {
+                    username: {
                         contains: search,
                         mode: "insensitive",
                     },
@@ -378,40 +493,64 @@ export class UsersService {
                         },
                     },
                 },
+                {
+                    hashTags: {
+                        hasSome: [search],
+                    },
+                },
+                {
+                    location: {
+                        contains: search,
+                        mode: "insensitive",
+                    },
+                },
             ];
         }
 
-        // 🔹 Default pagination (with included services)
-        const [artists, total] = await this.prisma.$transaction([
-            this.prisma.user.findMany({
-                where: baseWhere,
-                include: {
-                    services: {
-                        orderBy: { updatedAt: "desc" },
-                    },
-                    ReviewsGiven: true,
-                    ReviewsReceived: true,
+        // 🔹 Determine if we need to fetch all data (for sorting filters)
+        const needsFullDataset =
+            filter && ["top-rated", "recently-updated", "suggested"].includes(filter);
+
+        // 🔹 Build query options
+        const queryOptions: any = {
+            where: baseWhere,
+            include: {
+                services: {
+                    orderBy: { updatedAt: "desc" },
                 },
-                skip,
-                take: limit,
-                omit: { password: true },
-                orderBy: { created_at: "desc" },
-            }),
+                ReviewsGiven: true,
+                ReviewsReceived: true,
+            },
+            orderBy: { created_at: "desc" },
+        };
+
+        // Only add database pagination if NO filter is applied AND limit is provided
+        if (!needsFullDataset && limit) {
+            queryOptions.skip = (page - 1) * limit;
+            queryOptions.take = limit;
+        }
+
+        // 🔹 Fetch data
+        const [artistsData, total] = await this.prisma.$transaction([
+            this.prisma.user.findMany(queryOptions),
             this.prisma.user.count({ where: baseWhere }),
         ]);
 
-        let sortedArtists = artists;
+        // Remove password from results and cast to any to preserve included relations
+        const artists: any[] = artistsData.map(({ password, ...artist }) => artist);
+
+        let sortedArtists: any[] = artists;
 
         if (filter === "top-rated") {
-            artists.sort((a, b) => {
+            sortedArtists = [...artists].sort((a, b) => {
                 const avgA =
                     a.ReviewsReceived.length > 0
-                        ? a.ReviewsReceived.reduce((sum, r) => sum + r.rating, 0) /
+                        ? a.ReviewsReceived.reduce((sum: number, r: any) => sum + r.rating, 0) /
                           a.ReviewsReceived.length
                         : 0;
                 const avgB =
                     b.ReviewsReceived.length > 0
-                        ? b.ReviewsReceived.reduce((sum, r) => sum + r.rating, 0) /
+                        ? b.ReviewsReceived.reduce((sum: number, r: any) => sum + r.rating, 0) /
                           b.ReviewsReceived.length
                         : 0;
                 return avgB - avgA;
@@ -434,18 +573,29 @@ export class UsersService {
 
         // 🔹 Suggested artists (example: most services)
         if (filter === "suggested") {
-            sortedArtists = artists.sort(
+            sortedArtists = [...artists].sort(
                 (a, b) => (b.services?.length ?? 0) - (a.services?.length ?? 0),
             );
         }
 
-        // 🔹 Apply pagination after sort
-        const paginated = sortedArtists.slice(skip, skip + limit);
+        // 🔹 Apply pagination after sort ONLY if filter was applied or no limit
+        let paginated: any[];
+        if (needsFullDataset && limit) {
+            // Apply pagination after sorting
+            const skip = (page - 1) * limit;
+            paginated = sortedArtists.slice(skip, skip + limit);
+        } else if (!limit) {
+            // No limit - return all
+            paginated = sortedArtists;
+        } else {
+            // Database pagination was already applied
+            paginated = sortedArtists;
+        }
 
         return {
             total,
             currentPage: page,
-            totalPages: Math.ceil(total / limit),
+            totalPages: limit ? Math.ceil(total / limit) : 1,
             data: paginated,
         };
     }
@@ -464,7 +614,7 @@ export class UsersService {
     //     return user;
     // }
 
-    async findOne(id: string) {
+    async findOne(id: string, currentUserId: string) {
         const user = await this.prisma.user.findUnique({
             where: { id },
             omit: { password: true },
@@ -484,11 +634,36 @@ export class UsersService {
                                 id: true,
                                 full_name: true,
                                 profilePhoto: true,
+                                username: true,
                             },
                         },
                     },
                     orderBy: {
                         createdAt: "desc",
+                    },
+                },
+                following: {
+                    include: {
+                        following: {
+                            select: {
+                                id: true,
+                                full_name: true,
+                                profilePhoto: true,
+                                username: true,
+                            },
+                        },
+                    },
+                },
+                follwers: {
+                    include: {
+                        followers: {
+                            select: {
+                                id: true,
+                                full_name: true,
+                                profilePhoto: true,
+                                username: true,
+                            },
+                        },
                     },
                 },
             },
@@ -502,10 +677,130 @@ export class UsersService {
             where: { artistId: id },
         });
 
+        const followingCount = user.following ? user.following.length : 0;
+        const followerCount = user.follwers ? user.follwers.length : 0;
+
         return {
             ...user,
             averageRating: avgRating._avg.rating ? parseFloat(avgRating._avg.rating.toFixed(2)) : 0,
             totalReviews: avgRating._count.rating,
+            followingCount,
+            followerCount,
+        };
+    }
+
+    // --------find one and inquery user by email---------
+
+    async findOneUserIdInquiry(id: string, currentUserId: string) {
+        const user = await this.prisma.user.findUnique({
+            where: { id },
+            omit: { password: true },
+            include: {
+                services: {
+                    orderBy: { createdAt: "desc" },
+                },
+                profile: {
+                    include: {
+                        socialProfiles: true,
+                    },
+                },
+                ReviewsReceived: {
+                    include: {
+                        reviewer: {
+                            select: {
+                                id: true,
+                                full_name: true,
+                                profilePhoto: true,
+                                username: true,
+                            },
+                        },
+                    },
+                    orderBy: {
+                        createdAt: "desc",
+                    },
+                },
+                following: {
+                    include: {
+                        following: {
+                            select: {
+                                id: true,
+                                full_name: true,
+                                profilePhoto: true,
+
+                                username: true,
+                            },
+                        },
+                    },
+                },
+                follwers: {
+                    include: {
+                        followers: {
+                            select: {
+                                id: true,
+                                full_name: true,
+                                profilePhoto: true,
+                                username: true,
+                            },
+                        },
+                    },
+                },
+            },
+        });
+
+        if (!user) throw new NotFoundException("User not found");
+
+        const avgRating = await this.prisma.review.aggregate({
+            _avg: { rating: true },
+            _count: { rating: true },
+            where: { artistId: id },
+        });
+
+        const followingCount = user.following ? user.following.length : 0;
+        const followerCount = user.follwers ? user.follwers.length : 0;
+        // -------------------------- notification send logic --------------------------
+
+        // Example location: after user is created in database
+
+        //    --------- this user-------------
+        const currentUser = await this.prisma.user.findUnique({
+            where: { id: currentUserId },
+            select: {
+                id: true,
+                email: true,
+                full_name: true,
+                role: true,
+                username: true,
+            },
+        });
+
+        // Only emit if currentUser exists (prevents crash)
+        if (currentUser) {
+            // Emit registration event
+            this.eventEmitter.emit(EVENT_TYPES.INQUIRY_CREATE, {
+                action: "CREATE",
+                info: {
+                    id: currentUser.id,
+                    email: currentUser.email,
+                    name: currentUser.full_name,
+                    username: currentUser.username,
+                    role: currentUser.role,
+                    message:
+                        " i like your profile and i wanna buy your service " +
+                        currentUser.full_name,
+                    recipients: [{ id: user.id, email: user.email }],
+                },
+                meta: {
+                    INQUIRER: "email",
+                },
+            } as unknown as InquiryMeta);
+        }
+
+        return {
+            ...user,
+            averageRating: avgRating._avg.rating ? parseFloat(avgRating._avg.rating.toFixed(2)) : 0,
+            totalReviews: avgRating._count.rating,
+            followingCount,
+            followerCount,
         };
     }
 
@@ -565,6 +860,7 @@ export class UsersService {
             role: updatedUser.role,
             isActive: updatedUser.isActive,
             isVerified: updatedUser.isVerified,
+            username: updatedUser.username,
         };
     }
 
@@ -573,13 +869,15 @@ export class UsersService {
         console.log(exists);
 
         if (!exists) throw new NotFoundException("User not found");
-        if (exists?.isDeleted) throw new NotFoundException("User Already deleted");
+        // if (exists?.isDeleted) throw new NotFoundException("User Already deleted");
 
-        await this.prisma.user.update({
-            where: { id },
-            data: { isDeleted: true },
-            omit: { password: true },
-        });
+        // await this.prisma.user.update({
+        //     where: { id },
+        //     data: { isDeleted: true },
+        //     omit: { password: true },
+        // });
+
+        await this.prisma.user.delete({ where: { id } });
 
         return {
             status: 200,

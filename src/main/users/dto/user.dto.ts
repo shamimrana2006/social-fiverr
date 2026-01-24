@@ -1,6 +1,6 @@
 import { ApiHideProperty, ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { AuthProvider, Role, ValidationType } from "@prisma/client";
-import { Expose, Transform, Type } from "class-transformer";
+import { Transform, Type } from "class-transformer";
 import {
     IsArray,
     IsBoolean,
@@ -52,6 +52,17 @@ export class CreateUserDto {
     @IsOptional()
     @IsString()
     googleId?: string;
+
+    @ApiProperty({ example: "new-yourk usa", required: false })
+    @IsOptional()
+    @IsString()
+    location?: string;
+
+    @ApiProperty({ example: ["music", "art"], required: false })
+    @IsOptional()
+    @IsArray()
+    @IsString({ each: true })
+    hashTags?: string[];
 
     @ApiProperty({ example: 123456, required: false })
     @IsOptional()
@@ -145,6 +156,12 @@ export class UpdateUserDto {
     @IsEmail()
     email?: string;
 
+    @ApiProperty({ example: "john_doe", required: false })
+    @IsOptional()
+    @IsString()
+    @Transform(({ value }) => value?.trim())
+    username?: string;
+
     @ApiProperty({ example: "https://example.com/new-photo.jpg", required: false })
     @IsOptional()
     @IsString()
@@ -206,6 +223,17 @@ export class UpdateUserDto {
     @IsDateString()
     last_login_at?: Date;
 
+    @ApiProperty({ example: "new-yourk usa", required: false })
+    @IsOptional()
+    @IsString()
+    location?: string;
+
+    @ApiProperty({ example: ["music", "art"], required: false })
+    @IsOptional()
+    @IsArray()
+    @IsString({ each: true })
+    hashTags?: string[];
+
     @ApiProperty({ example: "2025-11-12T12:00:00Z", required: false })
     @IsOptional()
     @IsDateString()
@@ -218,6 +246,12 @@ export class UpdateMeDto {
     @IsString()
     full_name?: string;
 
+    @ApiProperty({ example: "john_doe", required: false })
+    @IsOptional()
+    @IsString()
+    @Transform(({ value }) => value?.trim())
+    username?: string;
+
     @ApiProperty({ example: "+8801700000000", required: false })
     @IsOptional()
     @IsString()
@@ -227,6 +261,17 @@ export class UpdateMeDto {
     @IsOptional()
     @IsString()
     profilePhoto?: string;
+
+    @ApiProperty({ example: "new-yourk usa", required: false })
+    @IsOptional()
+    @IsString()
+    location?: string;
+
+    @ApiProperty({ example: ["music", "art"], required: false })
+    @IsOptional()
+    @IsArray()
+    @IsString({ each: true })
+    hashTags?: string[];
 
     @ApiHideProperty()
     @IsOptional()
